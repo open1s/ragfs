@@ -1,0 +1,21 @@
+# ragfs-core — shared domain types, error types, trait definitions
+# No external storage dependencies — pure domain model
+
+[package]
+name = "ragfs-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+uuid.workspace = true
+chrono.workspace = true
+serde = { version = "1", features = ["derive"] }
+rkyv = { version = "0.8.16", features = ["uuid-1", "bytecheck"] }
+rkyv_derive = "0.8.16"
+toml.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

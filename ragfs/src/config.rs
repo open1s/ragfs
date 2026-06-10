@@ -1,0 +1,204 @@
+use directories::ProjectDirs;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    pub tenant_id: String,
+    pub llm_api_key: String,
+    pub llm_base_url: String,
+    pub llm_model: String,
+    pub turbovec_index_path: Option<PathBuf>,
+    pub tantivy_index_path: PathBuf,
+    pub watched_paths: Vec<PathBuf>,
+    pub embed_batch_size: usize,
+    pub embed_batch_timeout_ms: u64,
+    pub ttl_seconds: i64,
+    pub vector_dimension: usize,
+    pub reconciliation_interval_secs: u64,
+    pub api_listen_addr: String,
+}
+
+/// Fields that can be overridden per project via `.ragfs.toml`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ProjectConfig {
+    pub watched_paths: Option<Vec<PathBuf>>,
+    pub llm_api_key: Option<String>,
+    pub llm_base_url: Option<String>,
+    pub llm_model: Option<String>,
+    pub embed_batch_size: Option<usize>,
+    pub embed_batch_timeout_ms: Option<u64>,
+    pub ttl_seconds: Option<i64>,
+    pub vector_dimension: Option<usize>,
+    pub api_listen_addr: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            tenant_id: "default".into(),
+            llm_api_key: String::new(),
+            llm_base_url: "https://api.openai.com/v1".into(),
+            llm_model: "text-embedding-3-small".into(),
+            turbovec_index_path: None,
+            tantivy_index_path: dirs().map(|d| d.data_dir().join("tantivy-index")).unwrap_or_else(|| PathBuf::from("/tmp/ragfs-tantivy")),
+            watched_paths: vec![],
+            embed_batch_size: 32,
+            embed_batch_timeout_ms: 500,
+            ttl_seconds: 86400 * 30,
+            vector_dimension: 1536,
+            reconciliation_interval_secs: 300,
+            api_listen_addr: "127.0.0.1:9876".into(),
+        }
+    }
+}
+
+fn project_dir() -> Option<ProjectDirs> {
+    ProjectDirs::from("ai", "ragfs", "ragfs")
+}
+
+fn dirs() -> Option<directories::ProjectDirs> {
+    project_dir()
+}
+
+/// Walk up from `start` looking for `.ragfs.toml`. Returns the path to the
+/// config file if found, or `None` if none of the ancestor directories contain one.
+fn find_project_config(start: &Path) -> Option<PathBuf> {
+    let mut current = Some(start.to_path_buf());
+    while let Some(dir) = current {
+        let candidate = dir.join(".ragfs.toml");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        current = dir.parent().map(|p| p.to_path_buf());
+    }
+    None
+}
+
+impl Config {
+    /// Load global config, then merge project-local `.ragfs.toml` overrides.
+    ///
+    /// Resolution order (later wins):
+    /// 1. Built-in defaults
+    /// 2. `~/.config/ragfs/config.toml` (or platform equivalent)
+    /// 3. `RAGFS_CONFIG` env var
+    /// 4. `.ragfs.toml` found by walking up from cwd (field-level override)
+    pub fn load() -> crate::Result<Self> {
+        let mut config = Self::default();
+
+        if let Some(proj_dirs) = dirs() {
+            let config_path = proj_dirs.config_dir().join("config.toml");
+            if config_path.exists() {
+                let content = std::fs::read_to_string(&config_path)?;
+                config = toml::from_str(&content)?;
+            }
+        }
+
+        if let Ok(overrides) = std::env::var("RAGFS_CONFIG") {
+            if !overrides.is_empty() {
+                config = toml::from_str(&overrides)?;
+            }
+        }
+
+        // Project-level override (.ragfs.toml) — field-level merge
+        if let Ok(cwd) = std::env::current_dir() {
+            if let Some(project_path) = find_project_config(&cwd) {
+                if let Ok(content) = std::fs::read_to_string(&project_path) {
+                    if let Ok(project) = toml::from_str::<ProjectConfig>(&content) {
+                        config.merge(project);
+                    }
+                }
+            }
+        }
+
+        Ok(config)
+    }
+
+    fn merge(&mut self, p: ProjectConfig) {
+        if let Some(v) = p.watched_paths {
+            self.watched_paths = v;
+        }
+        if let Some(v) = p.llm_api_key {
+            self.llm_api_key = v;
+        }
+        if let Some(v) = p.llm_base_url {
+            self.llm_base_url = v;
+        }
+        if let Some(v) = p.llm_model {
+            self.llm_model = v;
+        }
+        if let Some(v) = p.embed_batch_size {
+            self.embed_batch_size = v;
+        }
+        if let Some(v) = p.embed_batch_timeout_ms {
+            self.embed_batch_timeout_ms = v;
+        }
+        if let Some(v) = p.ttl_seconds {
+            self.ttl_seconds = v;
+        }
+        if let Some(v) = p.vector_dimension {
+            self.vector_dimension = v;
+        }
+        if let Some(v) = p.api_listen_addr {
+            self.api_listen_addr = v;
+        }
+    }
+
+    pub fn collection_name(&self) -> String {
+        format!("ragfs-{}", self.tenant_id)
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        project_dir()
+            .map(|d| d.data_dir().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("/tmp/ragfs"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_collection_name() {
+        let mut cfg = Config::default();
+        cfg.tenant_id = "acme".into();
+        assert_eq!(cfg.collection_name(), "ragfs-acme");
+    }
+
+    #[test]
+    fn test_merge_project_overrides() {
+        let mut cfg = Config::default();
+        cfg.tenant_id = "global".into();
+
+        let project = ProjectConfig {
+            llm_api_key: Some("pk-xyz".into()),
+            watched_paths: Some(vec![PathBuf::from("/project")]),
+            ..Default::default()
+        };
+
+        cfg.merge(project);
+        assert_eq!(cfg.llm_api_key, "pk-xyz");
+        assert_eq!(cfg.watched_paths, vec![PathBuf::from("/project")]);
+        // unset fields keep defaults
+        assert_eq!(cfg.llm_base_url, "https://api.openai.com/v1");
+    }
+
+    #[test]
+    fn test_find_project_config_no_file() {
+        let tmp = std::env::temp_dir();
+        assert!(find_project_config(&tmp).is_none());
+    }
+
+    #[test]
+    fn test_find_project_config_found() {
+        let tmp = std::env::temp_dir();
+        let config_path = tmp.join(".ragfs.toml");
+        // Create a temp .ragfs.toml, test, then clean up
+        std::fs::write(&config_path, "").unwrap();
+        let found = find_project_config(&tmp);
+        std::fs::remove_file(&config_path).unwrap();
+        assert!(found.is_some());
+        assert_eq!(found.unwrap(), config_path);
+    }
+}

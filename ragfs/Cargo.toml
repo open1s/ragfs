@@ -1,0 +1,52 @@
+# ragfs — main binary crate
+
+[package]
+name = "ragfs"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ragfs"
+path = "src/main.rs"
+
+[lib]
+name = "ragfs"
+path = "src/lib.rs"
+
+[dependencies]
+ragfs-core = { path = "../ragfs-core" }
+
+# Async runtime
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+
+# HTTP server
+axum.workspace = true
+
+# Storage
+tantivy.workspace = true
+turbovec.workspace = true
+
+# File watching
+notify.workspace = true
+
+# Embedding
+reqwest.workspace = true
+
+# Config
+directories.workspace = true
+toml.workspace = true
+
+# Observability
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+# Utils
+uuid.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
