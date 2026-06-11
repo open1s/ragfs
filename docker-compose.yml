@@ -1,0 +1,16 @@
+services:
+  ragfs:
+    build: .
+    ports:
+      - "9876:9876"
+    volumes:
+      - ragfs-data:/root/.local/share/ragfs
+      - ragfs-config:/root/.config/ragfs
+      - ./docs:/docs:ro
+    environment:
+      - RUST_LOG=info
+      - RAGFS_CONFIG={"tenant_id":"default","watched_paths":["/docs"],"llm_api_key":"${LLM_API_KEY}","api_listen_addr":"0.0.0.0:9876"}
+
+volumes:
+  ragfs-data:
+  ragfs-config:

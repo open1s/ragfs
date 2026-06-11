@@ -27,3 +27,17 @@ reqwest = { version = "0.13.4", features = ["json"] }
 directories = "6.0.0"
 toml = "1.1"
 async-trait = "0.1"
+clap = { version = "4", features = ["derive", "env"] }
+
+[workspace.metadata.release]
+sign-commit = false
+sign-tag = false
+push-remote = "origin"
+consolidate-commits = true
+tag-message = "ragfs v{{version}}"
+tag-name = "v{{version}}"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"

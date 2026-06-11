@@ -6,6 +6,6 @@ pub mod chunk;
 pub mod error;
 pub mod traits;
 
-pub use chunk::{serialize_chunk, deserialize_chunk, Chunk, ChunkId, ChunkMetadata, MemoryType};
-pub use error::{Result, RagfsError};
-pub use traits::{Bm25Result, SearchFilter, SearchResult, Storage, Embedder};
+pub use chunk::{deserialize_chunk, serialize_chunk, Chunk, ChunkId, ChunkMetadata, MemoryType};
+pub use error::{RagfsError, Result};
+pub use traits::{Bm25Result, Embedder, SearchFilter, SearchResult, Storage};

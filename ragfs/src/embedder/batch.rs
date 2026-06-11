@@ -99,4 +99,8 @@ impl Embedder for BatchEmbedder {
     async fn embed_batch(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
         self.inner.embed_batch(texts).await
     }
+
+    fn dimension(&self) -> usize {
+        self.inner.dimension()
+    }
 }

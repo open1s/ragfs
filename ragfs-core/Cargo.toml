@@ -5,6 +5,7 @@
 name = "ragfs-core"
 version.workspace = true
 edition.workspace = true
+repository = "https://github.com/ragfs/ragfs"
 
 [dependencies]
 uuid.workspace = true

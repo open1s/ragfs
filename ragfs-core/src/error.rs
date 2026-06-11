@@ -2,7 +2,7 @@ use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, RagfsError>;
 
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum RagfsError {
     #[error("chunk not found: {0}")]
     ChunkNotFound(String),
@@ -23,13 +23,19 @@ pub enum RagfsError {
     Config(String),
 
     #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(String),
 
     #[error("serialization error: {0}")]
     Serialization(String),
 
     #[error("internal error: {0}")]
     Internal(String),
+}
+
+impl From<std::io::Error> for RagfsError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
+    }
 }
 
 impl From<std::str::ParseBoolError> for RagfsError {

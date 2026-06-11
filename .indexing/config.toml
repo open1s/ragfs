@@ -1,0 +1,5 @@
+# Ragfs configuration
+# This file overrides ~/.config/ragfs/config.toml
+
+watched_paths = ["demo", "docs"]
+turbovec_index_path = ".ragfs/turbovec"

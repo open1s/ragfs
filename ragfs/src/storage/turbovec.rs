@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use ragfs_core::{
-    Bm25Result, Chunk, ChunkId, ChunkMetadata, RagfsError as Error, Result, SearchFilter,
-    SearchResult, Storage,
+    Bm25Result, Chunk, ChunkId, ChunkMetadata, MemoryType, RagfsError as Error, Result,
+    SearchFilter, SearchResult, Storage,
 };
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -17,8 +17,11 @@ struct ChunkData {
     tenant_id: String,
     user_id: String,
     session_id: Option<String>,
+    memory_type: Option<MemoryType>,
     timestamp: i64,
     expires_at: i64,
+    tags: Vec<String>,
+    file_mtime: Option<u64>,
 }
 
 fn chunk_id_to_u64(id: &ChunkId) -> u64 {
@@ -48,7 +51,15 @@ impl TurboVecStorage {
     }
 
     pub fn with_path(mut self, path: PathBuf) -> Self {
-        self.path = Some(path);
+        let clean_path: PathBuf = {
+            let s = path.to_string_lossy();
+            if s.ends_with('/') {
+                PathBuf::from(s.trim_end_matches('/'))
+            } else {
+                path.clone()
+            }
+        };
+        self.path = Some(clean_path);
         self
     }
 
@@ -64,11 +75,16 @@ impl TurboVecStorage {
         })
     }
 
+    pub fn flush(&self) -> Result<()> {
+        self.save()
+    }
+
     pub fn save(&self) -> Result<()> {
         if let Some(path) = &self.path {
-            let index = self.index.read().map_err(|e| {
-                Error::Storage(format!("turbovec lock error: {e}"))
-            })?;
+            let index = self
+                .index
+                .read()
+                .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
             index
                 .write(path)
                 .map_err(|e| Error::Storage(format!("failed to save turbovec index: {e}")))?;
@@ -101,12 +117,59 @@ impl TurboVecStorage {
 
         if !filter.expired {
             let now = chrono::Utc::now().timestamp();
-            if data.expires_at < now {
+            if data.expires_at <= now {
                 return false;
             }
         }
 
         true
+    }
+
+    /// Delete all chunks for a file path regardless of tenant/user.
+    pub(crate) async fn delete_file_chunks_by_path(&self, file_path: &str) -> Result<usize> {
+        let mut index = self
+            .index
+            .write()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
+        let mut chunks = self
+            .chunks
+            .write()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
+
+        let to_remove: Vec<u64> = chunks
+            .iter()
+            .filter(|(_, data)| data.file_path == file_path)
+            .map(|(id, _)| *id)
+            .collect();
+
+        let count = to_remove.len();
+        for id in to_remove {
+            index.remove(id);
+            chunks.remove(&id);
+        }
+
+        Ok(count)
+    }
+}
+
+impl TurboVecStorage {
+    /// Get the file_mtime stored for a file path (returns the latest mtime found).
+    pub async fn get_file_mtime(&self, file_path: &str) -> Result<Option<u64>> {
+        let chunks = self
+            .chunks
+            .read()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
+
+        let mut latest_mtime: Option<u64> = None;
+        for data in chunks.values() {
+            if data.file_path == file_path {
+                if let Some(mtime) = data.file_mtime {
+                    latest_mtime = Some(latest_mtime.map(|curr| curr.max(mtime)).unwrap_or(mtime));
+                }
+            }
+        }
+
+        Ok(latest_mtime)
     }
 }
 
@@ -115,12 +178,14 @@ impl Storage for TurboVecStorage {
     async fn upsert_chunk(&self, chunk: &Chunk, vector: &[f32]) -> Result<()> {
         let id = chunk_id_to_u64(&chunk.id);
 
-        let mut index = self.index.write().map_err(|e| {
-            Error::Storage(format!("turbovec lock error: {e}"))
-        })?;
-        let mut chunks = self.chunks.write().map_err(|e| {
-            Error::Storage(format!("turbovec lock error: {e}"))
-        })?;
+        let mut index = self
+            .index
+            .write()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
+        let mut chunks = self
+            .chunks
+            .write()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
 
         index.remove(id);
         index
@@ -136,8 +201,11 @@ impl Storage for TurboVecStorage {
                 tenant_id: chunk.metadata.tenant_id.clone(),
                 user_id: chunk.metadata.user_id.clone(),
                 session_id: chunk.metadata.session_id.clone(),
+                memory_type: chunk.metadata.memory_type,
                 timestamp: chunk.metadata.timestamp,
                 expires_at: chunk.metadata.expires_at,
+                tags: chunk.metadata.tags.clone(),
+                file_mtime: chunk.metadata.file_mtime,
             },
         );
 
@@ -147,12 +215,14 @@ impl Storage for TurboVecStorage {
     async fn delete_chunk(&self, chunk_id: &ChunkId) -> Result<()> {
         let id = chunk_id_to_u64(chunk_id);
 
-        let mut index = self.index.write().map_err(|e| {
-            Error::Storage(format!("turbovec lock error: {e}"))
-        })?;
-        let mut chunks = self.chunks.write().map_err(|e| {
-            Error::Storage(format!("turbovec lock error: {e}"))
-        })?;
+        let mut index = self
+            .index
+            .write()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
+        let mut chunks = self
+            .chunks
+            .write()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
 
         index.remove(id);
         chunks.remove(&id);
@@ -163,9 +233,10 @@ impl Storage for TurboVecStorage {
     async fn get_chunk(&self, chunk_id: &ChunkId) -> Result<Option<Chunk>> {
         let id = chunk_id_to_u64(chunk_id);
 
-        let chunks = self.chunks.read().map_err(|e| {
-            Error::Storage(format!("turbovec lock error: {e}"))
-        })?;
+        let chunks = self
+            .chunks
+            .read()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
 
         match chunks.get(&id) {
             Some(data) => {
@@ -181,7 +252,9 @@ impl Storage for TurboVecStorage {
                         timestamp: data.timestamp,
                         expires_at: data.expires_at,
                         session_id: data.session_id.clone(),
-                        memory_type: None,
+                        memory_type: data.memory_type,
+                        tags: data.tags.clone(),
+                        file_mtime: None,
                     },
                 }))
             }
@@ -195,12 +268,14 @@ impl Storage for TurboVecStorage {
         filter: &SearchFilter,
         limit: usize,
     ) -> Result<Vec<SearchResult>> {
-        let index = self.index.read().map_err(|e| {
-            Error::Storage(format!("turbovec lock error: {e}"))
-        })?;
-        let chunks = self.chunks.read().map_err(|e| {
-            Error::Storage(format!("turbovec lock error: {e}"))
-        })?;
+        let index = self
+            .index
+            .read()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
+        let chunks = self
+            .chunks
+            .read()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
 
         let total = index.len();
         if total == 0 {
@@ -223,6 +298,7 @@ impl Storage for TurboVecStorage {
                     file_path: data.file_path.clone(),
                     score: scores[i],
                     session_id: data.session_id.clone(),
+                    tags: data.tags.clone(),
                 });
             }
         }
@@ -233,11 +309,67 @@ impl Storage for TurboVecStorage {
 
     async fn search_bm25(
         &self,
-        _query: &str,
-        _filter: &SearchFilter,
-        _limit: usize,
+        query: &str,
+        filter: &SearchFilter,
+        limit: usize,
     ) -> Result<Vec<Bm25Result>> {
-        Ok(vec![])
+        let chunks = self
+            .chunks
+            .read()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
+
+        let query_lower = query.to_lowercase();
+        let query_terms: Vec<&str> = query_lower.split_whitespace().collect();
+
+        if query_terms.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let now = chrono::Utc::now().timestamp();
+
+        let mut scored: Vec<(f32, &ChunkData)> = chunks
+            .values()
+            .filter(|d| {
+                if d.tenant_id != filter.tenant_id || d.user_id != filter.user_id {
+                    return false;
+                }
+                if !filter.expired && d.expires_at <= now {
+                    return false;
+                }
+                if let Some(ref sid) = filter.session_id {
+                    if d.session_id.as_deref() != Some(sid) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .filter_map(|d| {
+                let content_lower = d.content.to_lowercase();
+                let matches = query_terms.iter().filter(|term| content_lower.contains(*term)).count();
+                if matches == query_terms.len() {
+                    let score = matches as f32 * (1.0 + (d.content.len() as f32).log(10.0) * 0.1);
+                    Some((score, d))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let results: Vec<Bm25Result> = scored
+            .into_iter()
+            .take(limit)
+            .map(|(_, d)| Bm25Result {
+                chunk_id: d.chunk_id.clone(),
+                content: d.content.clone(),
+                file_path: d.file_path.clone(),
+                score: 1.0,
+                tags: d.tags.clone(),
+            })
+            .collect();
+
+        Ok(results)
     }
 
     async fn upsert_chunk_metadata(&self, _metadata: &ChunkMetadata) -> Result<()> {
@@ -246,9 +378,101 @@ impl Storage for TurboVecStorage {
 
     async fn reconcile_chunk(&self, chunk: &Chunk) -> Result<bool> {
         let id = chunk_id_to_u64(&chunk.id);
-        let chunks = self.chunks.read().map_err(|e| {
-            Error::Storage(format!("turbovec lock error: {e}"))
-        })?;
+        let chunks = self
+            .chunks
+            .read()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
         Ok(chunks.contains_key(&id))
+    }
+
+    async fn list_chunks(
+        &self,
+        filter: &SearchFilter,
+        tags: &[String],
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Chunk>> {
+        let chunks = self
+            .chunks
+            .read()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
+
+        let now = chrono::Utc::now().timestamp();
+        let mut matched: Vec<&ChunkData> = chunks
+            .values()
+            .filter(|d| {
+                if d.tenant_id != filter.tenant_id || d.user_id != filter.user_id {
+                    return false;
+                }
+                if !filter.expired && d.expires_at <= now {
+                    return false;
+                }
+                if let Some(ref sid) = filter.session_id {
+                    if d.session_id.as_deref() != Some(sid) {
+                        return false;
+                    }
+                }
+                if !tags.is_empty() && !tags.iter().all(|t| d.tags.contains(t)) {
+                    return false;
+                }
+                true
+            })
+            .collect();
+
+        matched.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        let page: Vec<Chunk> = matched
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .flat_map(|d| {
+                let parsed = ChunkId::from_str_opt(&d.chunk_id)?;
+                Some(Chunk {
+                    id: parsed,
+                    content: d.content.clone(),
+                    metadata: ChunkMetadata {
+                        tenant_id: d.tenant_id.clone(),
+                        user_id: d.user_id.clone(),
+                        file_path: d.file_path.clone(),
+                        timestamp: d.timestamp,
+                        expires_at: d.expires_at,
+                        session_id: d.session_id.clone(),
+                        memory_type: d.memory_type,
+                        tags: d.tags.clone(),
+                        file_mtime: None,
+                    },
+                })
+            })
+            .collect();
+
+        Ok(page)
+    }
+
+    async fn delete_file_chunks(&self, file_path: &str, filter: &SearchFilter) -> Result<usize> {
+        let mut index = self
+            .index
+            .write()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
+        let mut chunks = self
+            .chunks
+            .write()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
+
+        let to_remove: Vec<u64> = chunks
+            .iter()
+            .filter(|(_, data)| {
+                data.file_path == file_path
+                    && data.tenant_id == filter.tenant_id
+                    && data.user_id == filter.user_id
+            })
+            .map(|(id, _)| *id)
+            .collect();
+
+        let count = to_remove.len();
+        for id in to_remove {
+            index.remove(id);
+            chunks.remove(&id);
+        }
+
+        Ok(count)
     }
 }

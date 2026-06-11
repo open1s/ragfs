@@ -1,0 +1,3 @@
+[env]
+# Fix for esaxx-rs C++ compilation on macOS 26+
+CXXFLAGS = "-isysroot /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk -I/tmp/cstdint-patch"

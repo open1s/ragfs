@@ -1,0 +1,7 @@
+target/
+.git/
+.gitignore
+.jj/
+*.md
+justfile
+docker-compose.yml

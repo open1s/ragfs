@@ -1,4 +1,3 @@
-
 pub fn semantic_chunk(text: &str, target_tokens: usize) -> Vec<String> {
     let paragraphs: Vec<&str> = text
         .split("\n\n")

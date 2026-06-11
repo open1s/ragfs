@@ -1,35 +1,31 @@
 use crate::config::Config;
-use crate::embedder::ApiEmbedder;
 use crate::ingest::chunker::semantic_chunk;
 use crate::ingest::watcher::scan_existing_files;
-use crate::storage::{TantivyStorage, TurboVecStorage};
+use crate::storage::TurboVecStorage;
 use ragfs_core::chunk::{ChunkId, ChunkMetadata};
-use ragfs_core::{Chunk, Result as RagfsResult, Embedder as _, Storage as _};
+use ragfs_core::{Chunk, Embedder, Result as RagfsResult, SearchFilter, Storage as _};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 use uuid::Uuid;
 
 pub struct IngestPipeline {
     pub dense: Arc<TurboVecStorage>,
-    pub sparse: Arc<TantivyStorage>,
-    embedder: Arc<ApiEmbedder>,
-    config: Arc<Config>,
+    pub embedder: Arc<dyn Embedder>,
+    pub config: Arc<Config>,
     pending_writes: Arc<RwLock<HashMap<String, Chunk>>>,
 }
 
 impl IngestPipeline {
     pub fn new(
         dense: Arc<TurboVecStorage>,
-        sparse: Arc<TantivyStorage>,
-        embedder: Arc<ApiEmbedder>,
+        embedder: Arc<dyn Embedder>,
         config: Arc<Config>,
     ) -> Self {
         Self {
             dense,
-            sparse,
             embedder,
             config,
             pending_writes: Arc::new(RwLock::new(HashMap::new())),
@@ -37,6 +33,34 @@ impl IngestPipeline {
     }
 
     pub async fn ingest_file(&self, path: &PathBuf, user_id: &str) -> RagfsResult<Vec<ChunkId>> {
+        let path_str = path.to_string_lossy().to_string();
+
+        let current_mtime = match tokio::fs::metadata(path).await {
+            Ok(m) => m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()),
+            Err(_) => None,
+        };
+
+        if let Some(current) = current_mtime {
+            if let Ok(Some(stored_mtime)) = self.dense.get_file_mtime(&path_str).await {
+                if current == stored_mtime {
+                    debug!("skipping unchanged file {:?} (mtime={})", path, current);
+                    return Ok(vec![]);
+                }
+            }
+        }
+
+        let deleted_dense = self
+            .dense
+            .delete_file_chunks_by_path(&path_str)
+            .await
+            .unwrap_or(0);
+        if deleted_dense > 0 {
+            info!(
+                "deleted {} dense chunks before re-ingesting {:?}",
+                deleted_dense, path
+            );
+        }
+
         let content = match tokio::fs::read_to_string(path).await {
             Ok(c) => c,
             Err(e) => {
@@ -48,43 +72,40 @@ impl IngestPipeline {
         let file_uuid = Uuid::new_v4();
         let chunks = semantic_chunk(&content, 512);
         let chunk_count = chunks.len();
+        info!("ingest_file {:?}: {} chars, {} chunks", path, content.len(), chunk_count);
+
         let mut chunk_ids = Vec::with_capacity(chunk_count);
+
+        let current_mtime_for_meta = current_mtime;
 
         // Build all chunk structs first
         let mut chunk_metas: Vec<(Chunk, String)> = Vec::with_capacity(chunk_count);
         for (i, chunk_text) in chunks.iter().enumerate() {
+            debug!("  chunk[{}]: {:.80}", i, chunk_text);
             let metadata = ChunkMetadata::new(
                 self.config.tenant_id.clone(),
                 user_id.to_string(),
                 path.to_string_lossy().to_string(),
                 None,
                 self.config.ttl_seconds,
-            );
+            ).with_file_mtime(current_mtime_for_meta.unwrap_or(0));
             let chunk = Chunk::new(file_uuid, i as u32, chunk_text.clone(), metadata);
             chunk_metas.push((chunk, chunk_text.clone()));
         }
 
-        // Batch-embed all chunk texts in a single API call
         let texts: Vec<String> = chunk_metas.iter().map(|(_, t)| t.clone()).collect();
-        let vectors = self
-            .embedder
-            .embed_batch(texts)
-            .await
-            .unwrap_or_else(|e| {
-                error!("batch embedding failed for {:?}: {}", path, e);
-                vec![vec![0.0; self.config.vector_dimension]; chunk_count]
-            });
+        let vectors = self.embedder.embed_batch(texts).await.ok();
 
-        for ((chunk, _), vector) in chunk_metas.into_iter().zip(vectors.into_iter()) {
+        for (i, (chunk, _)) in chunk_metas.into_iter().enumerate() {
             let mut errors = Vec::new();
 
-            if let Err(e) = self.dense.upsert_chunk(&chunk, &vector).await {
+            let dense_vec = vectors
+                .as_ref()
+                .map(|v| &v[i])
+                .cloned()
+                .unwrap_or_else(|| vec![0.0; self.config.vector_dimension]);
+            if let Err(e) = self.dense.upsert_chunk(&chunk, &dense_vec).await {
                 error!("turbovec upsert failed for {:?}: {}", path, e);
-                errors.push(e);
-            }
-
-            if let Err(e) = self.sparse.upsert_chunk(&chunk, &vector).await {
-                error!("tantivy upsert failed for {:?}: {}", path, e);
                 errors.push(e);
             }
 
@@ -106,13 +127,26 @@ impl IngestPipeline {
         Ok(chunk_ids)
     }
 
-    pub async fn delete_file_chunks(&self, _path: &str) -> RagfsResult<()> {
-        self.dense.delete_chunk(&ChunkId::initial(Uuid::nil())).await?;
-        Ok(())
+    pub async fn delete_file_chunks(&self, path: &str, user_id: &str) -> RagfsResult<usize> {
+        let filter = SearchFilter {
+            tenant_id: self.config.tenant_id.clone(),
+            user_id: user_id.to_string(),
+            session_id: None,
+            expired: true,
+        };
+        let dense_count = self
+            .dense
+            .delete_file_chunks(path, &filter)
+            .await
+            .unwrap_or(0);
+        if dense_count > 0 {
+            info!("deleted {dense_count} chunks for path {path}");
+        }
+        Ok(dense_count)
     }
 
-    /// Retry pending writes: check both stores, re-embed + re-write if either is missing.
-    /// Returns number of chunks successfully written to both stores.
+    /// Retry pending writes: check dense store, re-embed + re-write if missing.
+    /// Returns number of chunks successfully written.
     pub async fn run_reconciliation(&self) -> RagfsResult<usize> {
         let pending = {
             let p = self.pending_writes.read().await;
@@ -122,32 +156,16 @@ impl IngestPipeline {
         let mut fixed = 0;
         for (chunk_id_str, chunk) in pending {
             let dense_ok = self.dense.reconcile_chunk(&chunk).await.unwrap_or(false);
-            let sparse_ok = self.sparse.reconcile_chunk(&chunk).await.unwrap_or(false);
 
-            if !dense_ok || !sparse_ok {
+            if !dense_ok {
                 let vector = self
                     .embedder
                     .embed(&chunk.content)
                     .await
                     .unwrap_or_else(|_| vec![0.0; self.config.vector_dimension]);
 
-                let mut retry_ok = true;
-
-                if !dense_ok {
-                    if let Err(e) = self.dense.upsert_chunk(&chunk, &vector).await {
-                        error!("reconciliation: dense upsert failed for {chunk_id_str}: {e}");
-                        retry_ok = false;
-                    }
-                }
-
-                if !sparse_ok {
-                    if let Err(e) = self.sparse.upsert_chunk(&chunk, &vector).await {
-                        error!("reconciliation: sparse upsert failed for {chunk_id_str}: {e}");
-                        retry_ok = false;
-                    }
-                }
-
-                if !retry_ok {
+                if let Err(e) = self.dense.upsert_chunk(&chunk, &vector).await {
+                    error!("reconciliation: dense upsert failed for {chunk_id_str}: {e}");
                     continue;
                 }
             }
@@ -188,24 +206,20 @@ impl IngestPipeline {
 
         let mut sorted_files: Vec<_> = files
             .into_iter()
-            .filter_map(|p| {
-                p.metadata()
-                    .ok()
-                    .map(|m| (m.modified().ok(), p))
-            })
+            .filter_map(|p| p.metadata().ok().map(|m| (m.modified().ok(), p)))
             .collect();
 
         sorted_files.sort_by(|a, b| b.0.cmp(&a.0));
 
-        let (recent, rest): (Vec<_>, Vec<_>) = sorted_files
-            .into_iter()
-            .map(|(_, p)| p)
-            .partition(|p| {
+        let (recent, rest): (Vec<_>, Vec<_>) =
+            sorted_files.into_iter().map(|(_, p)| p).partition(|p| {
                 p.metadata()
                     .map(|m| {
                         m.modified()
                             .map(|t| {
-                                t.elapsed().map(|d| d.as_secs() < 86400 * 7).unwrap_or(false)
+                                t.elapsed()
+                                    .map(|d| d.as_secs() < 86400 * 7)
+                                    .unwrap_or(false)
                             })
                             .unwrap_or(false)
                     })
@@ -214,17 +228,19 @@ impl IngestPipeline {
 
         let recent_count = recent.len();
         let rest_count = rest.len();
+        let user_id = &self.config.user_id;
         for path in recent {
-            let user_id = "backfill";
             let _ = self.ingest_file(&path, user_id).await;
         }
 
         for path in rest {
-            let user_id = "backfill";
             let _ = self.ingest_file(&path, user_id).await;
         }
 
-        info!("backfill complete: {} recent, {} deferred", recent_count, rest_count);
+        info!(
+            "backfill complete: {} recent, {} deferred",
+            recent_count, rest_count
+        );
         Ok(())
     }
 }

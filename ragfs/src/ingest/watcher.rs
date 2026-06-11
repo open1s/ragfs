@@ -26,8 +26,8 @@ impl FileWatcher {
         let paths_clone = paths.clone();
         let event_tx_clone = event_tx.clone();
 
-        let watcher = notify::recommended_watcher(move |res: std::result::Result<notify::Event, notify::Error>| {
-            match res {
+        let watcher = notify::recommended_watcher(
+            move |res: std::result::Result<notify::Event, notify::Error>| match res {
                 Ok(event) => {
                     for path in event.paths {
                         if !is_indexable_file(&path) {
@@ -49,8 +49,8 @@ impl FileWatcher {
                 Err(e) => {
                     error!("watch error: {}", e);
                 }
-            }
-        })?;
+            },
+        )?;
 
         let mut watcher = watcher;
         for path in &paths_clone {
@@ -142,9 +142,9 @@ pub fn is_indexable_file(path: &Path) -> bool {
     }
 
     let extensions = [
-        "rs", "py", "ts", "tsx", "js", "jsx", "go", "java", "c", "cpp", "h", "hpp",
-        "md", "txt", "json", "toml", "yaml", "yml", "xml", "html", "css", "scss",
-        "sh", "bash", "zsh", "ps1", "sql", "graphql", "vue", "svelte",
+        "rs", "py", "ts", "tsx", "js", "jsx", "go", "java", "c", "cpp", "h", "hpp", "md", "txt",
+        "json", "toml", "yaml", "yml", "xml", "html", "css", "scss", "sh", "bash", "zsh", "ps1",
+        "sql", "graphql", "vue", "svelte",
     ];
 
     path.extension()

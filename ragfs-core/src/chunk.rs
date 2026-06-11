@@ -27,7 +27,10 @@ impl ChunkId {
     }
 
     pub fn initial(file_uuid: Uuid) -> Self {
-        Self { file_uuid, version: 0 }
+        Self {
+            file_uuid,
+            version: 0,
+        }
     }
 
     pub fn file_uuid(&self) -> Uuid {
@@ -96,9 +99,7 @@ impl MemoryType {
     }
 }
 
-#[derive(
-    Debug, Clone, SerdeSerialize, SerdeDeserialize, Archive, Serialize, Deserialize,
-)]
+#[derive(Debug, Clone, SerdeSerialize, SerdeDeserialize, Archive, Serialize, Deserialize)]
 pub struct ChunkMetadata {
     pub tenant_id: String,
     pub user_id: String,
@@ -109,6 +110,10 @@ pub struct ChunkMetadata {
     pub session_id: Option<String>,
     #[serde(default)]
     pub memory_type: Option<MemoryType>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub file_mtime: Option<u64>,
 }
 
 impl ChunkMetadata {
@@ -129,6 +134,8 @@ impl ChunkMetadata {
             expires_at: expires.timestamp(),
             session_id,
             memory_type: None,
+            tags: vec![],
+            file_mtime: None,
         }
     }
 
@@ -136,11 +143,19 @@ impl ChunkMetadata {
         self.memory_type = Some(memory_type);
         self
     }
+
+    pub fn with_tags(mut self, tags: Vec<String>) -> Self {
+        self.tags = tags;
+        self
+    }
+
+    pub fn with_file_mtime(mut self, file_mtime: u64) -> Self {
+        self.file_mtime = Some(file_mtime);
+        self
+    }
 }
 
-#[derive(
-    Debug, Clone, SerdeSerialize, SerdeDeserialize, Archive, Serialize, Deserialize,
-)]
+#[derive(Debug, Clone, SerdeSerialize, SerdeDeserialize, Archive, Serialize, Deserialize)]
 pub struct Chunk {
     pub id: ChunkId,
     pub content: String,
@@ -166,21 +181,19 @@ impl Chunk {
 }
 
 pub fn serialize_chunk(chunk: &Chunk) -> Vec<u8> {
-    rkyv::to_bytes::<_, 256>(chunk)
+    rkyv::to_bytes::<rkyv::rancor::Panic>(chunk)
         .expect("chunk serialization failed")
-        .to_vec()
+        .into_vec()
 }
 
 /// # Safety
 ///
 /// The bytes must be a valid archive of a `Chunk` produced by `serialize_chunk`.
 pub unsafe fn deserialize_chunk(bytes: &[u8]) -> Chunk {
-    let archived = rkyv::archived_root::<Chunk>(bytes);
-    rkyv::Deserialize::<Chunk, rkyv::Infallible>::deserialize(
-        archived,
-        &mut rkyv::Infallible,
-    )
-    .expect("chunk deserialization failed")
+    unsafe {
+        rkyv::api::high::from_bytes_unchecked::<Chunk, rkyv::rancor::Panic>(bytes)
+            .expect("chunk deserialization failed")
+    }
 }
 
 #[cfg(test)]

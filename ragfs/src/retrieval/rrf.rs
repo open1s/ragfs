@@ -19,10 +19,7 @@ pub fn rrf_fusion(
         .map(|(rank, r)| (r.chunk_id.as_str(), (rank, r)))
         .collect();
 
-    let all_ids: std::collections::HashSet<_> = dense_map
-        .keys()
-        .chain(sparse_map.keys())
-        .collect();
+    let all_ids: std::collections::HashSet<_> = dense_map.keys().chain(sparse_map.keys()).collect();
 
     let mut scored: Vec<_> = all_ids
         .iter()
@@ -52,9 +49,13 @@ pub fn rrf_fusion(
                 .or_else(|| sparse_result.as_ref().map(|r| r.file_path.clone()))
                 .unwrap_or_default();
 
-            let session_id = dense_result
+            let session_id = dense_result.as_ref().and_then(|r| r.session_id.clone());
+
+            let tags = dense_result
                 .as_ref()
-                .and_then(|r| r.session_id.clone());
+                .map(|r| r.tags.clone())
+                .or_else(|| sparse_result.as_ref().map(|r| r.tags.clone()))
+                .unwrap_or_default();
 
             FusedResult {
                 chunk_id: id_str.to_string(),
@@ -62,11 +63,16 @@ pub fn rrf_fusion(
                 file_path,
                 score: dense_score + sparse_score,
                 session_id,
+                tags,
             }
         })
         .collect();
 
-    scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    scored.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     scored
 }
 
@@ -77,6 +83,7 @@ pub struct FusedResult {
     pub file_path: String,
     pub score: f32,
     pub session_id: Option<String>,
+    pub tags: Vec<String>,
 }
 
 #[cfg(test)]
@@ -92,6 +99,7 @@ mod tests {
                 file_path: "/a".to_string(),
                 score: 0.9,
                 session_id: None,
+                tags: vec![],
             },
             SearchResult {
                 chunk_id: "b:0".to_string(),
@@ -99,6 +107,7 @@ mod tests {
                 file_path: "/b".to_string(),
                 score: 0.8,
                 session_id: None,
+                tags: vec![],
             },
         ];
         let sparse = vec![Bm25Result {
@@ -106,6 +115,7 @@ mod tests {
             content: "content a".to_string(),
             file_path: "/a".to_string(),
             score: 0.7,
+            tags: vec![],
         }];
 
         let fused = rrf_fusion(&dense, &sparse, 60);
@@ -129,6 +139,7 @@ mod tests {
             file_path: "/a".to_string(),
             score: 0.9,
             session_id: None,
+            tags: vec![],
         }];
         let sparse: Vec<Bm25Result> = vec![];
         let fused = rrf_fusion(&dense, &sparse, 60);
@@ -144,6 +155,7 @@ mod tests {
             content: "content b".to_string(),
             file_path: "/b".to_string(),
             score: 0.7,
+            tags: vec![],
         }];
         let fused = rrf_fusion(&dense, &sparse, 60);
         assert_eq!(fused.len(), 1);

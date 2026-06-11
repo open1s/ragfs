@@ -4,6 +4,17 @@
 name = "ragfs"
 version.workspace = true
 edition.workspace = true
+repository = "https://github.com/ragfs/ragfs"
+
+[features]
+default = []
+local-embedding = [
+  "dep:candle-core",
+  "dep:candle-nn",
+  "dep:candle-transformers",
+  "dep:hf-hub",
+  "dep:tokenizers",
+]
 
 [[bin]]
 name = "ragfs"
@@ -25,7 +36,6 @@ futures.workspace = true
 axum.workspace = true
 
 # Storage
-tantivy.workspace = true
 turbovec.workspace = true
 
 # File watching
@@ -50,3 +60,16 @@ serde_json.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
+clap.workspace = true
+
+# Local embedding (candle-based, optional via local-embedding feature)
+candle-core = { version = "0.9", optional = true, default-features = false, features = ["accelerate"] }
+candle-nn = { version = "0.9", optional = true }
+candle-transformers = { version = "0.9", optional = true }
+hf-hub = { version = "0.4", optional = true, features = ["tokio"] }
+tokenizers = { version = "0.23", optional = true, default-features = false, features = ["fancy-regex"] }
+
+
+
+[dev-dependencies]
+tempfile = "3"
