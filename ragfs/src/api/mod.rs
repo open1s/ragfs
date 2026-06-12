@@ -3,6 +3,7 @@ pub mod memory;
 pub mod retrieve;
 pub mod schema;
 
+use crate::config::Config;
 use crate::ingest::IngestPipeline;
 use crate::retrieval::RetrievalEngine;
 use axum::extract::{FromRequestParts, Request, State};
@@ -23,6 +24,7 @@ use tokio::sync::RwLock;
 
 #[derive(Clone)]
 pub struct AppState {
+    pub config: Arc<Config>,
     pub retrieval: RetrievalEngine,
     pub embedder: Arc<dyn Embedder>,
     pub pipeline: Arc<IngestPipeline>,
@@ -340,6 +342,8 @@ mod integration_tests {
 
             let retrieval = RetrievalEngine::new(turbovec, tantivy);
 
+            let config = Arc::new(ragfs::config::Config::default());
+
             Self {
                 state: AppState {
                     retrieval,
@@ -348,6 +352,7 @@ mod integration_tests {
                     rate_limiter: Arc::new(RateLimiter::new(10000, 1)),
                     metrics: Arc::new(Metrics::new()),
                     api_key: None,
+                    config,
                 },
                 _tmp: tmp,
             }

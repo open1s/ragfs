@@ -1,5 +1,27 @@
-# Ragfs configuration
+# ragfs configuration
 # This file overrides ~/.config/ragfs/config.toml
 
+# Directories to watch for file changes
 watched_paths = ["demo", "docs"]
-turbovec_index_path = ".ragfs/turbovec"
+
+# Server addresses
+api_listen_addr = "127.0.0.1:9876"
+mcp_listen_addr = "127.0.0.1:9877"
+
+# API key for authenticating requests (optional)
+# api_key = "sk-..."
+
+# Embedding dimensions
+vector_dimension = 1536
+
+# LLM / embedding API
+# llm_api_key = "..."
+# llm_base_url = "https://api.openai.com/v1"
+# llm_model = "text-embedding-3-small"
+
+# Memory TTL in seconds (30 days)
+ttl_seconds = 2592000
+
+# Rate limiting
+# rate_limit_max_requests = 100
+# rate_limit_window_secs = 60

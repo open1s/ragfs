@@ -10,7 +10,6 @@ pub struct Config {
     pub llm_base_url: String,
     pub llm_model: String,
     pub turbovec_index_path: Option<PathBuf>,
-    pub tantivy_index_path: PathBuf,
     pub watched_paths: Vec<PathBuf>,
     pub embed_batch_size: usize,
     pub embed_batch_timeout_ms: u64,
@@ -18,6 +17,7 @@ pub struct Config {
     pub vector_dimension: usize,
     pub reconciliation_interval_secs: u64,
     pub api_listen_addr: String,
+    pub mcp_listen_addr: String,
     pub rate_limit_max_requests: usize,
     pub rate_limit_window_secs: u64,
     pub api_key: Option<String>,
@@ -39,12 +39,12 @@ struct ProjectOnly {
     pub ttl_seconds: Option<i64>,
     pub vector_dimension: Option<usize>,
     pub api_listen_addr: Option<String>,
+    pub mcp_listen_addr: Option<String>,
     pub rate_limit_max_requests: Option<usize>,
     pub rate_limit_window_secs: Option<u64>,
     pub api_key: Option<String>,
     pub embedding_cache_size: Option<usize>,
     pub turbovec_index_path: Option<PathBuf>,
-    pub tantivy_index_path: Option<PathBuf>,
     pub reconciliation_interval_secs: Option<u64>,
 }
 
@@ -61,6 +61,7 @@ pub struct ProjectConfig {
     pub ttl_seconds: Option<i64>,
     pub vector_dimension: Option<usize>,
     pub api_listen_addr: Option<String>,
+    pub mcp_listen_addr: Option<String>,
     pub rate_limit_max_requests: Option<usize>,
     pub rate_limit_window_secs: Option<u64>,
     pub api_key: Option<String>,
@@ -76,7 +77,6 @@ impl Default for Config {
             llm_base_url: "https://api.openai.com/v1".into(),
             llm_model: "text-embedding-3-small".into(),
             turbovec_index_path: None,
-            tantivy_index_path: PathBuf::from(".ragfs/tantivy-index"),
             watched_paths: vec![],
             embed_batch_size: 32,
             embed_batch_timeout_ms: 500,
@@ -84,6 +84,7 @@ impl Default for Config {
             vector_dimension: 1536,
             reconciliation_interval_secs: 300,
             api_listen_addr: "127.0.0.1:9876".into(),
+            mcp_listen_addr: "127.0.0.1:9877".into(),
             rate_limit_max_requests: 100,
             rate_limit_window_secs: 60,
             api_key: None,
@@ -123,15 +124,29 @@ fn find_indexing_config(start: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Walk up from `start` looking for `.ragfs/config.toml`. Returns the path if found.
+fn find_ragfs_config(start: &Path) -> Option<PathBuf> {
+    let mut current = Some(start.to_path_buf());
+    while let Some(dir) = current {
+        let candidate = dir.join(".ragfs").join("config.toml");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+        current = dir.parent().map(|p| p.to_path_buf());
+    }
+    None
+}
+
 impl Config {
-    /// Load global config, then merge project-local `.indexing/config.toml` and `.ragfs.toml` overrides.
+    /// Load global config, then merge project-local config files.
     ///
     /// Resolution order (later wins):
     /// 1. Built-in defaults
     /// 2. `~/.config/ragfs/config.toml` (or platform equivalent)
-    /// 3. `.indexing/config.toml` found by walking up from cwd (field-level override)
-    /// 4. `RAGFS_CONFIG` env var (full override)
-    /// 5. `.ragfs.toml` found by walking up from cwd (field-level override)
+    /// 3. `.indexing/config.toml` found by walking up from cwd (legacy, field-level)
+    /// 4. `.ragfs/config.toml` found by walking up from cwd (standard, field-level)
+    /// 5. `RAGFS_CONFIG` env var (full override)
+    /// 6. `.ragfs.toml` found by walking up from cwd (field-level override)
     pub fn load() -> crate::Result<Self> {
         let mut config = Self::default();
 
@@ -158,12 +173,23 @@ impl Config {
             }
         }
 
-        // Project .indexing/config.toml (field-level override, same as global config)
+        // Project .indexing/config.toml (legacy, field-level override)
         if let Ok(cwd) = std::env::current_dir() {
             if let Some(indexing_path) = find_indexing_config(&cwd) {
                 if let Ok(content) = std::fs::read_to_string(&indexing_path) {
                     if let Ok(indexing_proj) = toml::from_str::<ProjectOnly>(&content) {
                         config.merge_project_only(indexing_proj);
+                    }
+                }
+            }
+        }
+
+        // Project .ragfs/config.toml (new standard location, field-level override)
+        if let Ok(cwd) = std::env::current_dir() {
+            if let Some(ragfs_path) = find_ragfs_config(&cwd) {
+                if let Ok(content) = std::fs::read_to_string(&ragfs_path) {
+                    if let Ok(ragfs_proj) = toml::from_str::<ProjectOnly>(&content) {
+                        config.merge_project_only(ragfs_proj);
                     }
                 }
             }
@@ -202,12 +228,12 @@ impl Config {
         if let Some(v) = p.ttl_seconds { self.ttl_seconds = v; }
         if let Some(v) = p.vector_dimension { self.vector_dimension = v; }
         if let Some(v) = p.api_listen_addr { self.api_listen_addr = v; }
+        if let Some(v) = p.mcp_listen_addr { self.mcp_listen_addr = v; }
         if let Some(v) = p.rate_limit_max_requests { self.rate_limit_max_requests = v; }
         if let Some(v) = p.rate_limit_window_secs { self.rate_limit_window_secs = v; }
         if let Some(v) = p.api_key { self.api_key = Some(v); }
         if let Some(v) = p.embedding_cache_size { self.embedding_cache_size = v; }
         if let Some(v) = p.turbovec_index_path { self.turbovec_index_path = Some(v); }
-        if let Some(v) = p.tantivy_index_path { self.tantivy_index_path = v; }
         if let Some(v) = p.reconciliation_interval_secs { self.reconciliation_interval_secs = v; }
     }
 
@@ -241,6 +267,9 @@ impl Config {
         }
         if let Some(v) = p.api_listen_addr {
             self.api_listen_addr = v;
+        }
+        if let Some(v) = p.mcp_listen_addr {
+            self.mcp_listen_addr = v;
         }
         if let Some(v) = p.rate_limit_max_requests {
             self.rate_limit_max_requests = v;

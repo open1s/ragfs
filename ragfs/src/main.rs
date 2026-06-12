@@ -1,3 +1,6 @@
+#[cfg(feature = "mcp")]
+use ragfs::mcp;
+
 use clap::Parser;
 use ragfs::api::{router, AppState, Metrics, RateLimiter};
 use ragfs::cli::Cli;
@@ -36,7 +39,7 @@ async fn main() -> Result<()> {
 
     tracing_subscriber::fmt::init();
 
-    let config = Config::load()?;
+    let config = Arc::new(Config::load()?);
     info!("ragfs starting (tenant={})", config.tenant_id);
 
 
@@ -77,14 +80,19 @@ async fn main() -> Result<()> {
         info!("to enable dense search, set llm_api_key or build with --features local-embedding");
         Arc::new(NoopEmbedder)
     } else {
-        let inner: Arc<dyn Embedder> = Arc::new(ApiEmbedder::new(LlmConfig::from(config.clone())));
-        Arc::new(EmbeddingCache::new(inner, config.embedding_cache_size))
+        let api = ApiEmbedder::new(LlmConfig::from((*config).clone()));
+        let batched = ragfs::embedder::BatchEmbedder::new(
+            api,
+            config.embed_batch_size,
+            std::time::Duration::from_millis(config.embed_batch_timeout_ms),
+        );
+        Arc::new(EmbeddingCache::new(Arc::new(batched), config.embedding_cache_size))
     };
 
     let pipeline = Arc::new(IngestPipeline::new(
         turbovec.clone(),
         embedder.clone(),
-        Arc::new(config.clone()),
+        config.clone(),
     ));
 
     // Backfill: ingest existing files from watched paths
@@ -135,14 +143,37 @@ async fn main() -> Result<()> {
     ));
     let metrics = Arc::new(Metrics::new());
 
-    let app = router(AppState {
+    let app_state = AppState {
+        config: config.clone(),
         retrieval,
         embedder,
         pipeline: pipeline.clone(),
         rate_limiter,
         metrics,
         api_key: config.api_key.clone(),
-    });
+    };
+
+    #[cfg(feature = "mcp")]
+    {
+        let mcp_state = Arc::new(app_state.clone());
+        let mcp_addr = config.mcp_listen_addr.clone();
+        tokio::spawn(async move {
+            if let Err(e) = mcp::run_mcp_http(mcp_state, &mcp_addr).await {
+                tracing::error!("MCP server failed: {e}");
+            }
+        });
+        info!("MCP HTTP server configured on http://{}", config.mcp_listen_addr);
+    }
+
+    let app = router(app_state);
+
+    // Write PID file when running as daemon child
+    if cli.daemon {
+        use ragfs::cli::Cli;
+        Cli::write_pid(std::process::id())
+            .map_err(|e| ragfs_core::RagfsError::Config(e))?;
+        info!("daemon PID {} written", std::process::id());
+    }
 
     let addr = &config.api_listen_addr;
     let listener = tokio::net::TcpListener::bind(addr).await?;
