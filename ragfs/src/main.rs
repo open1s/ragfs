@@ -37,6 +37,18 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    // No subcommand and not --daemon: show help
+    if !cli.daemon {
+        let mut app: clap::Command = clap::Command::new("ragfs");
+        app = app.about("Memory RAG sidecar — CLI + daemon");
+        app.print_help().ok();
+        println!();
+        println!();
+        println!("  Start the daemon:  ragfs start");
+        println!("  Get help:          ragfs help");
+        return Ok(());
+    }
+
     tracing_subscriber::fmt::init();
 
     let config = Arc::new(Config::load()?);
