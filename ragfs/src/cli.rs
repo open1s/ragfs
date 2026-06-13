@@ -118,7 +118,10 @@ impl Cli {
         let config_path = config_dir.join("config.toml");
 
         if config_path.exists() {
-            return Err(format!("{} already exists, not overwriting", config_path.display()));
+            return Err(format!(
+                "{} already exists, not overwriting",
+                config_path.display()
+            ));
         }
 
         let watched_paths: Vec<String> = match paths {
@@ -126,7 +129,8 @@ impl Cli {
             None => vec![".".to_string()],
         };
 
-        let watched_str = watched_paths.iter()
+        let watched_str = watched_paths
+            .iter()
             .map(|p| format!(r#""{}""#, p))
             .collect::<Vec<_>>()
             .join(", ");
@@ -178,13 +182,23 @@ ttl_seconds = 2592000
         let project_dir = if self.project_dir.is_absolute() {
             self.project_dir.clone()
         } else {
-            std::env::current_dir().map_err(|e| e.to_string())?.join(&self.project_dir)
+            std::env::current_dir()
+                .map_err(|e| e.to_string())?
+                .join(&self.project_dir)
         };
         if !project_dir.exists() {
-            return Err(format!("project directory not found: {}", project_dir.display()));
+            return Err(format!(
+                "project directory not found: {}",
+                project_dir.display()
+            ));
         }
-        std::env::set_current_dir(&project_dir)
-            .map_err(|e| format!("failed to change to project dir {}: {}", project_dir.display(), e))?;
+        std::env::set_current_dir(&project_dir).map_err(|e| {
+            format!(
+                "failed to change to project dir {}: {}",
+                project_dir.display(),
+                e
+            )
+        })?;
 
         match cmd {
             Commands::Init { paths } => {
@@ -362,8 +376,7 @@ ttl_seconds = 2592000
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {}", parent.display(), e))?;
         }
-        std::fs::write(&path, pid.to_string())
-            .map_err(|e| format!("failed to write PID file: {e}"))
+        std::fs::write(&path, pid.to_string()).map_err(|e| format!("failed to write PID file: {e}"))
     }
 
     fn remove_pid() {
@@ -414,7 +427,8 @@ ttl_seconds = 2592000
         };
 
         // Spawn self as daemon child with same project dir
-        let exe = std::env::current_exe().map_err(|e| format!("failed to get executable path: {e}"))?;
+        let exe =
+            std::env::current_exe().map_err(|e| format!("failed to get executable path: {e}"))?;
         let mut cmd = std::process::Command::new(&exe);
         cmd.arg("--daemon");
         cmd.arg("--project-dir");
@@ -433,7 +447,9 @@ ttl_seconds = 2592000
             });
         }
 
-        let child = cmd.spawn().map_err(|e| format!("failed to start daemon: {e}"))?;
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to start daemon: {e}"))?;
         let pid = child.id();
 
         // Give it a moment to write its PID file
@@ -506,13 +522,13 @@ ttl_seconds = 2592000
     #[cfg(feature = "mcp")]
     #[allow(unused_variables)]
     async fn do_mcp(transport: &str, url: Option<&str>) -> Result<(), String> {
-        use mcp_server::{router::RouterService, ByteTransport, Server};
         use crate::api::{AppState, Metrics, RateLimiter};
         use crate::config::Config;
         use crate::ingest::IngestPipeline;
         use crate::mcp::McpRouter;
         use crate::retrieval::RetrievalEngine;
-        use crate::storage::TurboVecStorage;
+        use crate::storage::{TantivyStorage, TurboVecStorage};
+        use mcp_server::{router::RouterService, ByteTransport, Server};
         use ragfs_core::Embedder;
         use std::path::PathBuf;
         use std::sync::Arc;
@@ -525,18 +541,27 @@ ttl_seconds = 2592000
             .clone()
             .map(|p: PathBuf| {
                 let p_str = p.to_string_lossy();
-                if p_str.ends_with('/') { p } else { PathBuf::from(format!("{}/", p_str)) }
+                if p_str.ends_with('/') {
+                    p
+                } else {
+                    PathBuf::from(format!("{}/", p_str))
+                }
             })
             .unwrap_or_else(|| PathBuf::from(".ragfs/turbovec-index/"));
-        let turbovec: Arc<TurboVecStorage> = if turbovec_path.exists() {
+        let index_file = turbovec_path.join("index.tvim");
+        let turbovec: Arc<TurboVecStorage> = if index_file.exists() {
             Arc::new(
-                TurboVecStorage::load(&turbovec_path)
-                    .map_err(|e| format!("failed to load turbo vec: {e}"))?,
+                TurboVecStorage::load(&index_file)
+                    .map_err(|e| format!("failed to load turbovec: {e}"))?
+                    .with_path(index_file.clone()),
             )
         } else {
+            std::fs::create_dir_all(&turbovec_path)
+                .map_err(|e| format!("failed to create turbovec dir: {e}"))?;
             Arc::new(
                 TurboVecStorage::new(config.vector_dimension, 4)
-                    .map_err(|e| format!("failed to create turbo vec: {e}"))?,
+                    .map_err(|e| format!("failed to create turbovec: {e}"))?
+                    .with_path(index_file.clone()),
             )
         };
 
@@ -554,24 +579,41 @@ ttl_seconds = 2592000
             Arc::new(crate::llm::NoopEmbedder)
         } else {
             use crate::embedder::{ApiEmbedder, BatchEmbedder};
-            use crate::llm::LlmConfig;
             use crate::llm::cache::EmbeddingCache;
+            use crate::llm::LlmConfig;
             let api = ApiEmbedder::new(LlmConfig::from(config.as_ref().clone()));
             let batched = BatchEmbedder::new(
                 api,
                 config.embed_batch_size,
                 std::time::Duration::from_millis(config.embed_batch_timeout_ms),
             );
-            Arc::new(EmbeddingCache::new(Arc::new(batched), config.embedding_cache_size))
+            Arc::new(EmbeddingCache::new(
+                Arc::new(batched),
+                config.embedding_cache_size,
+            ))
         };
+
+        let tantivy_path = turbovec_path.join("tantivy-index");
+        let tantivy: Arc<TantivyStorage> = Arc::new(
+            TantivyStorage::new(&tantivy_path)
+                .map_err(|e| format!("failed to create tantivy: {e}"))?,
+        );
 
         let pipeline = Arc::new(IngestPipeline::new(
             turbovec.clone(),
+            tantivy.clone(),
             embedder.clone(),
             config.clone(),
         ));
 
-        let retrieval = RetrievalEngine::new(turbovec.clone());
+        // Rehydrate turbovec metadata from tantivy after disk load.
+        match pipeline.rehydrate_dense_from_sparse(10_000).await {
+            Ok(0) => tracing::info!("cli-mcp: no chunks to rehydrate"),
+            Ok(n) => tracing::info!("cli-mcp: rehydrated {n} chunks"),
+            Err(e) => tracing::warn!("cli-mcp: rehydrate failed: {e}"),
+        }
+
+        let retrieval = RetrievalEngine::new(turbovec.clone(), tantivy.clone());
 
         let rate_limiter = Arc::new(RateLimiter::new(
             config.rate_limit_max_requests,

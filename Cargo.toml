@@ -28,6 +28,9 @@ directories = "6.0.0"
 toml = "1.1"
 async-trait = "0.1"
 clap = { version = "4", features = ["derive", "env"] }
+pdf-extract = "0.7"
+zip = "2"
+roxmltree = "0.20"
 
 [workspace.metadata.release]
 sign-commit = false

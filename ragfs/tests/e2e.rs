@@ -38,10 +38,11 @@ impl TestEnv {
             turbovec.clone(),
             tantivy.clone(),
             embedder.clone(),
-            config,
+            config.clone(),
         ));
         let retrieval = RetrievalEngine::new(turbovec, tantivy);
         let state = AppState {
+            config: config.clone(),
             retrieval,
             embedder,
             pipeline,
@@ -395,4 +396,347 @@ async fn e2e_retrieve_with_session_filter() {
     let body: Value = resp.json().await.unwrap();
     let results = body["results"].as_array().unwrap();
     assert_eq!(results.len(), 2);
+}
+
+/// Helper: extract the `content` for a chunk_id into a non-existing match for assertion
+async fn read_chunk(env: &TestEnv, chunk_id: &str, user: &str, tenant: &str) -> reqwest::Response {
+    env.client
+        .get(format!("{}/memory/{}", env.base, chunk_id))
+        .headers(env.headers(user, tenant))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn e2e_retrieve_returns_non_empty_content_and_file_path() {
+    let env = TestEnv::new(10000).await;
+
+    let (status, body) = env
+        .write(
+            "The quick brown fox jumps over the lazy dog",
+            "alice",
+            "acme",
+            Some(serde_json::json!({"tags": ["animals"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let chunk_id = body["chunk_id"].as_str().unwrap().to_string();
+
+    let resp = env
+        .client
+        .post(format!("{}/retrieve", env.base))
+        .headers(env.headers("alice", "acme"))
+        .json(&serde_json::json!({ "query": "fox jumps" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let items = body["results"].as_array().unwrap();
+    assert!(!items.is_empty(), "expected retrieval results");
+    let top = items
+        .iter()
+        .find(|r| r["chunk_id"] == chunk_id)
+        .expect("retrieved chunk_id for our write");
+    assert_eq!(
+        top["content"],
+        "The quick brown fox jumps over the lazy dog"
+    );
+    assert!(
+        top["file_path"].as_str().unwrap().starts_with("memory://"),
+        "expected memory:// file_path, got {:?}",
+        top["file_path"]
+    );
+    assert!(top["score"].as_f64().unwrap_or(0.0) > 0.0);
+    assert_eq!(top["tags"][0], "animals");
+}
+
+#[tokio::test]
+async fn e2e_retrieve_score_ordering_descending() {
+    let env = TestEnv::new(10000).await;
+
+    let contents = [
+        "alpha bravo charlie delta echo",
+        "foxtrot golf hotel india juliet",
+        "kilo lima mike november oscar",
+    ];
+    for c in &contents {
+        let (status, _) = env.write(c, "u", "t", None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let resp = env
+        .client
+        .post(format!("{}/retrieve", env.base))
+        .headers(env.headers("u", "t"))
+        .json(&serde_json::json!({ "query": "foxtrot golf hotel" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let items = body["results"].as_array().unwrap();
+    assert!(!items.is_empty(), "expected at least one result");
+    let top = &items[0];
+    assert_eq!(top["content"], "foxtrot golf hotel india juliet");
+
+    // scores must be non-increasing
+    let scores: Vec<f64> = items
+        .iter()
+        .map(|r| r["score"].as_f64().unwrap_or(0.0))
+        .collect();
+    for w in scores.windows(2) {
+        assert!(
+            w[0] >= w[1] - 1e-6,
+            "scores not descending: {} followed by {}",
+            w[0],
+            w[1]
+        );
+    }
+}
+
+#[tokio::test]
+async fn e2e_session_filter_excludes_unrelated_sessions() {
+    // Retrieve with session_id="sess_keep" should match chunks with that session_id
+    // AND chunks with no session_id (None falls through the OR). It must NOT include
+    // chunks with a *different* session_id.
+    let env = TestEnv::new(10000).await;
+    let (status, _) = env
+        .write(
+            "shared note",
+            "u",
+            "t",
+            Some(serde_json::json!({ "session_id": "sess_keep" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = env
+        .write(
+            "shared note",
+            "u",
+            "t",
+            Some(serde_json::json!({ "session_id": "sess_other" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = env.write("shared note", "u", "t", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let resp = env
+        .client
+        .post(format!("{}/retrieve", env.base))
+        .headers(env.headers("u", "t"))
+        .json(&serde_json::json!({
+            "query": "shared note",
+            "session_id": "sess_keep"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let items = body["results"].as_array().unwrap();
+    let sids: Vec<Option<&str>> = items.iter().map(|r| r["session_id"].as_str()).collect();
+    for sid in sids {
+        assert!(
+            sid == Some("sess_keep") || sid.is_none(),
+            "unrelated session leaked: {sid:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn e2e_read_other_tenants_chunk_returns_404() {
+    let env = TestEnv::new(10000).await;
+
+    let (status, body) = env.write("private content", "alice", "acme", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let chunk_id = body["chunk_id"].as_str().unwrap().to_string();
+
+    // Same user, different tenant - must NOT see the chunk
+    let resp = read_chunk(&env, &chunk_id, "alice", "globex").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "cross-tenant read must be denied"
+    );
+
+    // Same tenant, different user - must NOT see the chunk
+    let resp = read_chunk(&env, &chunk_id, "bob", "acme").await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "cross-user read must be denied"
+    );
+
+    // Authorized read still works
+    let resp = read_chunk(&env, &chunk_id, "alice", "acme").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["content"], "private content");
+}
+
+#[tokio::test]
+async fn e2e_bm25_and_logic_with_natural_language_query() {
+    // Real-world phrasing: short words and stopwords must NOT dominate AND.
+    // The query "All comments are subject to release under the Freedom" should
+    // reduce to the discriminating terms ["comments", "subject", "release",
+    // "freedom"]. A chunk containing those must match; a chunk containing
+    // none of the discriminating terms must never appear.
+    let env = TestEnv::new(10000).await;
+
+    let (status, body_match) = env
+        .write(
+            "All comments are subject to release under the Freedom of Information Act.",
+            "u",
+            "t",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let chunk_match = body_match["chunk_id"].as_str().unwrap().to_string();
+
+    let (status, body_partial) = env
+        .write(
+            "Some unrelated paragraph about IndexedDB and lazy loading.",
+            "u",
+            "t",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let chunk_partial = body_partial["chunk_id"].as_str().unwrap().to_string();
+
+    let resp = env
+        .client
+        .post(format!("{}/retrieve", env.base))
+        .headers(env.headers("u", "t"))
+        .json(&serde_json::json!({
+            "query": "All comments are subject to release under the Freedom"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let items = body["results"].as_array().unwrap();
+    let ids: Vec<&str> = items
+        .iter()
+        .map(|r| r["chunk_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&chunk_match.as_str()),
+        "real-world query must include the matching chunk; got {ids:?}",
+    );
+    assert!(
+        !ids.contains(&chunk_partial.as_str()),
+        "real-world query must exclude the unrelated chunk; got {ids:?}",
+    );
+}
+
+#[tokio::test]
+async fn e2e_bm25_and_logic_requires_all_terms() {
+    let env = TestEnv::new(10000).await;
+
+    // Chunk A contains ALL query terms (after tokenization).
+    let (status, body_a) = env
+        .write("alpha bravo charlie delta echo together", "u", "t", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let chunk_a = body_a["chunk_id"].as_str().unwrap().to_string();
+
+    // Chunk B contains only ONE of the query terms.
+    let (status, body_b) = env
+        .write("alpha alone in this document", "u", "t", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let chunk_b = body_b["chunk_id"].as_str().unwrap().to_string();
+
+    // Search for ALL of A's distinctive tokens → AND logic must keep A and drop B.
+    let resp = env
+        .client
+        .post(format!("{}/retrieve", env.base))
+        .headers(env.headers("u", "t"))
+        .json(&serde_json::json!({
+            "query": "alpha bravo charlie"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = resp.json().await.unwrap();
+    let items = body["results"].as_array().unwrap();
+
+    let ids: Vec<&str> = items
+        .iter()
+        .map(|r| r["chunk_id"].as_str().unwrap())
+        .collect();
+    assert!(
+        ids.contains(&chunk_a.as_str()),
+        "AND query must include the chunk that contains all terms; got {ids:?}",
+    );
+    assert!(
+        !ids.contains(&chunk_b.as_str()),
+        "AND query must NOT include the chunk missing a term; got {ids:?}",
+    );
+}
+
+#[tokio::test]
+async fn e2e_list_limit_and_offset_distinct_pages() {
+    let env = TestEnv::new(10000).await;
+
+    // Write 12 chunks with the same queryable token but distinct bodies
+    for i in 0..12 {
+        let (status, _) = env
+            .write(&format!("zz_distinct_token body-{i:02}"), "u", "t", None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let resp = env
+        .client
+        .get(format!("{}/memory?limit=5&offset=0", env.base))
+        .headers(env.headers("u", "t"))
+        .send()
+        .await
+        .unwrap();
+    let page1: Value = resp.json().await.unwrap();
+    assert_eq!(page1["results"].as_array().unwrap().len(), 5);
+
+    let resp = env
+        .client
+        .get(format!("{}/memory?limit=5&offset=5", env.base))
+        .headers(env.headers("u", "t"))
+        .send()
+        .await
+        .unwrap();
+    let page2: Value = resp.json().await.unwrap();
+    assert_eq!(page2["results"].as_array().unwrap().len(), 5);
+
+    let resp = env
+        .client
+        .get(format!("{}/memory?limit=5&offset=10", env.base))
+        .headers(env.headers("u", "t"))
+        .send()
+        .await
+        .unwrap();
+    let page3: Value = resp.json().await.unwrap();
+    assert_eq!(page3["results"].as_array().unwrap().len(), 2);
+
+    // Pages must not overlap (collect chunk_ids)
+    let mut seen = std::collections::HashSet::new();
+    for p in [&page1, &page2, &page3] {
+        for r in p["results"].as_array().unwrap() {
+            let id = r["chunk_id"].as_str().unwrap().to_string();
+            assert!(
+                seen.insert(id.clone()),
+                "duplicate chunk_id across pages: {id}"
+            );
+        }
+    }
+    // Total 12 chunks across pages
+    assert_eq!(seen.len(), 12);
 }

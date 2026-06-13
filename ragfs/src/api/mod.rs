@@ -337,12 +337,10 @@ mod integration_tests {
                 turbovec.clone(),
                 tantivy.clone(),
                 embedder.clone(),
-                config,
+                config.clone(),
             ));
 
             let retrieval = RetrievalEngine::new(turbovec, tantivy);
-
-            let config = Arc::new(ragfs::config::Config::default());
 
             Self {
                 state: AppState {
@@ -603,9 +601,9 @@ mod integration_tests {
             .await
             .unwrap();
         assert_eq!(read_resp.status(), StatusCode::OK);
-        let body: Value = read_resp.json().await.unwrap();
-        assert_eq!(body["chunk_id"], chunk_id);
-        assert_eq!(body["content"], "read test content");
+        let read_body: Value = read_resp.json().await.unwrap();
+        assert_eq!(read_body["chunk_id"], chunk_id);
+        assert_eq!(read_body["content"], "read test content");
     }
 
     #[tokio::test]

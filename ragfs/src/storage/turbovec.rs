@@ -79,6 +79,49 @@ impl TurboVecStorage {
         self.save()
     }
 
+    /// Rehydrate the in-memory `chunks: HashMap<u64, ChunkData>` from a list of
+    /// `(Chunk, raw vector)`. Used after `load()` to rebuild metadata side-tables
+    /// that don't get serialized into the binary `.tvim` file. Pairs with
+    /// tantivy as the source of truth for `content`, `metadata`, etc.
+    ///
+    /// Vectors are not re-added to the underlying `IdMapIndex` here — `IdMapIndex`
+    /// owns its own load path that reconstructs the quantized codes from disk.
+    /// This method only repopulates the `chunks` HashMap so `apply_filter` and
+    /// dense search assemble `SearchResult`s correctly after restart.
+    pub fn import_chunks(&self, items: Vec<(Chunk, Vec<f32>)>) -> Result<usize> {
+        let _index = self
+            .index
+            .read()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
+        let mut chunks = self
+            .chunks
+            .write()
+            .map_err(|e| Error::Storage(format!("turbovec lock error: {e}")))?;
+
+        let mut imported = 0;
+        for (chunk, _vector) in items {
+            let id = chunk_id_to_u64(&chunk.id);
+            chunks.insert(
+                id,
+                ChunkData {
+                    chunk_id: chunk.id.to_string(),
+                    content: chunk.content.clone(),
+                    file_path: chunk.metadata.file_path.clone(),
+                    tenant_id: chunk.metadata.tenant_id.clone(),
+                    user_id: chunk.metadata.user_id.clone(),
+                    session_id: chunk.metadata.session_id.clone(),
+                    memory_type: chunk.metadata.memory_type,
+                    timestamp: chunk.metadata.timestamp,
+                    expires_at: chunk.metadata.expires_at,
+                    tags: chunk.metadata.tags.clone(),
+                    file_mtime: chunk.metadata.file_mtime,
+                },
+            );
+            imported += 1;
+        }
+        Ok(imported)
+    }
+
     pub fn save(&self) -> Result<()> {
         if let Some(path) = &self.path {
             let index = self
@@ -345,7 +388,10 @@ impl Storage for TurboVecStorage {
             })
             .filter_map(|d| {
                 let content_lower = d.content.to_lowercase();
-                let matches = query_terms.iter().filter(|term| content_lower.contains(*term)).count();
+                let matches = query_terms
+                    .iter()
+                    .filter(|term| content_lower.contains(*term))
+                    .count();
                 if matches == query_terms.len() {
                     let score = matches as f32 * (1.0 + (d.content.len() as f32).log(10.0) * 0.1);
                     Some((score, d))

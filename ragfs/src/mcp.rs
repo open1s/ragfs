@@ -221,9 +221,10 @@ impl Router for McpRouter {
                         .await
                         .map_err(|e| ToolError::ExecutionError(e.to_string()))?;
 
-                    Ok(vec![Content::text(
-                        format!(r#"{{"chunk_id": "{}"}}"#, chunk.id),
-                    )])
+                    Ok(vec![Content::text(format!(
+                        r#"{{"chunk_id": "{}"}}"#,
+                        chunk.id
+                    ))])
                 }
                 "memory_list" => {
                     let input: ListInput = serde_json::from_value(arguments)
@@ -239,7 +240,9 @@ impl Router for McpRouter {
                     let tags: Vec<String> = input
                         .tags
                         .as_ref()
-                        .map(|s: &String| s.split(',').map(|t: &str| t.trim().to_string()).collect())
+                        .map(|s: &String| {
+                            s.split(',').map(|t: &str| t.trim().to_string()).collect()
+                        })
                         .unwrap_or_default();
 
                     let chunks = Storage::list_chunks(
@@ -301,7 +304,8 @@ impl Router for McpRouter {
                     let mut updated_chunk = chunk;
                     updated_chunk.metadata.expires_at = chrono::Utc::now().timestamp();
 
-                    let vector: Vec<f32> = match state.embedder.embed(&updated_chunk.content).await {
+                    let vector: Vec<f32> = match state.embedder.embed(&updated_chunk.content).await
+                    {
                         Ok(v) => v,
                         Err(_) => vec![0.0; state.embedder.dimension()],
                     };
@@ -310,9 +314,7 @@ impl Router for McpRouter {
                         .await
                         .map_err(|e| ToolError::ExecutionError(e.to_string()))?;
 
-                    Ok(vec![Content::text(
-                        r#"{"status": "deleted"}"#,
-                    )])
+                    Ok(vec![Content::text(r#"{"status": "deleted"}"#)])
                 }
                 _ => Err(ToolError::NotFound(format!("tool '{}' not found", name))),
             }
@@ -327,9 +329,7 @@ impl Router for McpRouter {
         &self,
         _uri: &str,
     ) -> Pin<Box<dyn Future<Output = Result<String, ResourceError>> + Send + 'static>> {
-        Box::pin(async move {
-            Err(ResourceError::NotFound("no resources available".into()))
-        })
+        Box::pin(async move { Err(ResourceError::NotFound("no resources available".into())) })
     }
 
     fn list_prompts(&self) -> Vec<mcp_spec::prompt::Prompt> {
@@ -340,9 +340,7 @@ impl Router for McpRouter {
         &self,
         _prompt_name: &str,
     ) -> Pin<Box<dyn Future<Output = Result<String, PromptError>> + Send + 'static>> {
-        Box::pin(async move {
-            Err(PromptError::NotFound("no prompts available".into()))
-        })
+        Box::pin(async move { Err(PromptError::NotFound("no prompts available".into())) })
     }
 }
 

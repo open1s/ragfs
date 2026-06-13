@@ -34,7 +34,10 @@ pub async fn retrieve_handler(
     State(state): State<AppState>,
     Json(body): Json<RetrieveRequest>,
 ) -> Result<Json<RetrieveResponse>, AppError> {
-    info!("retrieve: query={:?} tenant={} user={}", body.query, headers.tenant_id, headers.user_id);
+    info!(
+        "retrieve: query={:?} tenant={} user={}",
+        body.query, headers.tenant_id, headers.user_id
+    );
     let retrieval = &state.retrieval;
 
     let filter = SearchFilter {

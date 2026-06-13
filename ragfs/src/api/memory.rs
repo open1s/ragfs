@@ -66,7 +66,7 @@ pub async fn read_memory(
 
     let chunk = state
         .pipeline
-        .dense
+        .sparse
         .get_chunk(&chunk_id)
         .await
         .map_err(AppError::from)?
@@ -116,7 +116,7 @@ pub async fn list_memories(
 
     let chunks = state
         .pipeline
-        .dense
+        .sparse
         .list_chunks(&filter, &tags, limit, offset)
         .await
         .map_err(AppError::from)?;
@@ -184,6 +184,13 @@ pub async fn write_memory(
         .await
         .map_err(AppError::from)?;
 
+    state
+        .pipeline
+        .sparse
+        .upsert_chunk(&chunk, &vector)
+        .await
+        .map_err(AppError::from)?;
+
     Ok(Json(MemoryWriteResponse {
         chunk_id: chunk.id.to_string(),
     }))
@@ -199,7 +206,7 @@ pub async fn delete_memory(
 
     // TTL-based expiry: set expires_at to now and re-upsert.
     // The chunk becomes invisible to queries and is cleaned up by compaction.
-    let mut chunk = match state.pipeline.dense.get_chunk(&chunk_id).await {
+    let mut chunk = match state.pipeline.sparse.get_chunk(&chunk_id).await {
         Ok(Some(c)) => c,
         Ok(None) => return Ok(Json(serde_json::json!({"status": "deleted"}))),
         Err(e) => return Err(AppError::from(e)),
@@ -220,6 +227,13 @@ pub async fn delete_memory(
     state
         .pipeline
         .dense
+        .upsert_chunk(&chunk, &vector)
+        .await
+        .map_err(AppError::from)?;
+
+    state
+        .pipeline
+        .sparse
         .upsert_chunk(&chunk, &vector)
         .await
         .map_err(AppError::from)?;

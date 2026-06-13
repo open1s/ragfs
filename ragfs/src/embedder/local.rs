@@ -2,9 +2,26 @@ use async_trait::async_trait;
 use candle_core::{Device, Tensor, D};
 use candle_nn::VarBuilder;
 use candle_transformers::models::bert::{BertModel, Config, DTYPE};
-use hf_hub::api::sync::Api;
 use ragfs_core::{Embedder, RagfsError, Result};
+use std::path::PathBuf;
 use tokenizers::Tokenizer;
+
+fn find_in_hf_cache(relative: &str) -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let base = PathBuf::from(home).join(".cache/huggingface/hub");
+    let snapshot_dir = base.join("models--sentence-transformers--all-MiniLM-L6-v2/snapshots");
+    let dir = std::fs::read_dir(&snapshot_dir).ok()?;
+    let mut snapshots: Vec<PathBuf> = dir.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+    snapshots.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+    snapshots.last().and_then(|snap| {
+        let file = snap.join(relative);
+        if file.exists() {
+            Some(file)
+        } else {
+            None
+        }
+    })
+}
 
 pub struct LocalEmbedder {
     model: BertModel,
@@ -14,27 +31,28 @@ pub struct LocalEmbedder {
 }
 
 impl LocalEmbedder {
-    pub fn new(dim: usize) -> Result<Self> {
+    pub fn new(_cfg_dim: usize) -> Result<Self> {
         let device = Device::Cpu;
 
-        let api = Api::new()
-            .map_err(|e| RagfsError::Embedding(format!("failed to init HuggingFace API: {e}")))?;
-        let repo = api.model("sentence-transformers/all-MiniLM-L6-v2".to_string());
+        let load_path = |name: &str| -> Result<PathBuf> {
+            if let Some(cached) = find_in_hf_cache(name) {
+                return Ok(cached);
+            }
+            Err(RagfsError::Embedding(format!(
+                "model file not found in HF cache: {name}"
+            )))
+        };
 
-        let config_path = repo
-            .get("config.json")
-            .map_err(|e| RagfsError::Embedding(format!("failed to download config.json: {e}")))?;
-        let tokenizer_path = repo.get("tokenizer.json").map_err(|e| {
-            RagfsError::Embedding(format!("failed to download tokenizer.json: {e}"))
-        })?;
-        let weights_path = repo.get("model.safetensors").map_err(|e| {
-            RagfsError::Embedding(format!("failed to download model.safetensors: {e}"))
-        })?;
+        let config_path = load_path("config.json")?;
+        let tokenizer_path = load_path("tokenizer.json")?;
+        let weights_path = load_path("model.safetensors")?;
 
-        let config = std::fs::read_to_string(config_path)
+        let config_str = std::fs::read_to_string(config_path)
             .map_err(|e| RagfsError::Embedding(format!("failed to read config.json: {e}")))?;
-        let config: Config = serde_json::from_str(&config)
+        let config: Config = serde_json::from_str(&config_str)
             .map_err(|e| RagfsError::Embedding(format!("failed to parse config.json: {e}")))?;
+
+        let dim = config.hidden_size;
 
         let tokenizer = Tokenizer::from_file(tokenizer_path)
             .map_err(|e| RagfsError::Embedding(format!("failed to load tokenizer: {e}")))?;
