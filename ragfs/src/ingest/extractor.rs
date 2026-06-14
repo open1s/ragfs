@@ -40,15 +40,12 @@ pub fn extract_text(path: &Path) -> std::io::Result<String> {
 }
 
 fn extract_pdf(path: &Path) -> std::io::Result<String> {
-    pdf_extract::extract_text(path).map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::Other, format!("pdf extract: {e}"))
-    })
+    pdf_extract::extract_text(path).map_err(|e| std::io::Error::other(format!("pdf extract: {e}")))
 }
 
 fn extract_pdf_from_bytes(bytes: &[u8]) -> std::io::Result<String> {
-    pdf_extract::extract_text_from_mem(bytes).map_err(|e| {
-        std::io::Error::new(std::io::ErrorKind::Other, format!("pdf extract: {e}"))
-    })
+    pdf_extract::extract_text_from_mem(bytes)
+        .map_err(|e| std::io::Error::other(format!("pdf extract: {e}")))
 }
 
 fn extract_docx(path: &Path) -> std::io::Result<String> {
@@ -57,7 +54,14 @@ fn extract_docx(path: &Path) -> std::io::Result<String> {
 }
 
 fn extract_docx_bytes(bytes: &[u8]) -> std::io::Result<String> {
-    read_zip_xml_text(bytes, &["word/document.xml", "word/comments.xml", "word/footnotes.xml"])
+    read_zip_xml_text(
+        bytes,
+        &[
+            "word/document.xml",
+            "word/comments.xml",
+            "word/footnotes.xml",
+        ],
+    )
 }
 
 fn extract_pptx(path: &Path) -> std::io::Result<String> {
@@ -67,9 +71,9 @@ fn extract_pptx(path: &Path) -> std::io::Result<String> {
 
 fn extract_pptx_bytes(bytes: &[u8]) -> std::io::Result<String> {
     let mut reader = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("pptx open: {e}")))?;
+        .map_err(|e| std::io::Error::other(format!("pptx open: {e}")))?;
 
-    let mut slide_xml_names: Vec<String> = (1..=reader.len())
+    let slide_xml_names: Vec<String> = (1..=reader.len())
         .map(|i| format!("ppt/slides/slide{i}.xml"))
         .collect();
 
@@ -127,7 +131,7 @@ fn extract_pptx_bytes(bytes: &[u8]) -> std::io::Result<String> {
 
 fn read_zip_xml_text(zip_bytes: &[u8], names: &[&str]) -> std::io::Result<String> {
     let mut reader = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, format!("zip open: {e}")))?;
+        .map_err(|e| std::io::Error::other(format!("zip open: {e}")))?;
     let mut out = String::new();
     for name in names {
         let xml = match zip_read_string(&mut reader, name) {

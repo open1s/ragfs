@@ -144,7 +144,7 @@ pub fn is_indexable_file(path: &Path) -> bool {
     let extensions = [
         "rs", "py", "ts", "tsx", "js", "jsx", "go", "java", "c", "cpp", "h", "hpp", "md", "txt",
         "json", "toml", "yaml", "yml", "xml", "html", "css", "scss", "sh", "bash", "zsh", "ps1",
-        "sql", "graphql", "vue", "svelte",
+        "sql", "graphql", "vue", "svelte", "pdf", "docx", "pptx",
     ];
 
     path.extension()
